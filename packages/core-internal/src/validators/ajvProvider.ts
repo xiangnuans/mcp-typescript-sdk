@@ -83,6 +83,15 @@ export class AjvJsonSchemaValidator implements jsonSchemaValidator {
     private _ajv2019: AjvLike | undefined;
     /** True iff the constructor received a caller-supplied engine; the `$schema` dispatch is skipped. */
     private readonly _userAjv: boolean;
+    /**
+     * Compiled validators for `$id`-less schemas, keyed by a stable serialization.
+     * Ajv retains every `compile()` result in its engine scope for the engine's
+     * lifetime, so without this an identical schema seen on each `tools/list`
+     * refresh would recompile and be retained forever — an unbounded leak for
+     * long-running clients (#2605). Schemas carrying an `$id` are already deduped
+     * inside Ajv by that key and skip this map.
+     */
+    private readonly _compiledCache = new Map<string, AjvValidateFunction>();
 
     /**
      * @param ajv - Optional pre-configured AJV-compatible instance. When supplied, this instance is
@@ -130,10 +139,7 @@ export class AjvJsonSchemaValidator implements jsonSchemaValidator {
 
     getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
         const engine = this._engineFor(schema);
-        const ajvValidator =
-            '$id' in schema && typeof schema.$id === 'string'
-                ? (engine.getSchema(schema.$id) ?? engine.compile(schema))
-                : engine.compile(schema);
+        const ajvValidator = this._compile(engine, schema);
 
         return (input: unknown): JsonSchemaValidatorResult<T> => {
             const valid = ajvValidator(input);
@@ -150,6 +156,28 @@ export class AjvJsonSchemaValidator implements jsonSchemaValidator {
                       errorMessage: engine.errorsText(ajvValidator.errors)
                   };
         };
+    }
+
+    /**
+     * Compile `schema` on `engine`, reusing a prior compilation when possible.
+     * A schema carrying an `$id` is deduped inside Ajv's scope by that key; one
+     * without is deduped here by a stable serialization, so an identical schema
+     * (e.g. the same tool `outputSchema` returned on every `tools/list`) compiles
+     * exactly once instead of leaking a fresh validator into Ajv's scope on every
+     * call (#2605). Distinct schemas still compile independently — matching Ajv's
+     * own per-schema retention.
+     */
+    private _compile(engine: AjvLike, schema: JsonSchemaType): AjvValidateFunction {
+        if ('$id' in schema && typeof schema.$id === 'string') {
+            return engine.getSchema(schema.$id) ?? engine.compile(schema);
+        }
+        const key = JSON.stringify(schema);
+        let validator = this._compiledCache.get(key);
+        if (validator === undefined) {
+            validator = engine.compile(schema);
+            this._compiledCache.set(key, validator);
+        }
+        return validator;
     }
 }
 
